@@ -23,9 +23,11 @@
     },
     "versions": [
         {
-            "version": "3.9.3",
+            "version": "3.9.4",
             "status": "testing",
-            "kicad_version": "6.0"
+            "kicad_version": "8.0",
+            "kicad_version_max": "10.0",
+            "runtime": "swig"
         }
     ]
 }

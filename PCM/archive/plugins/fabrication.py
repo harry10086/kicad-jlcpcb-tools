@@ -32,6 +32,8 @@ from pcbnew import (  # pylint: disable=import-error
     wxPoint,
 )
 
+from .helpers import get_is_dnp
+
 # Compatibility hack for V6 / V7 / V7.99
 try:
     from pcbnew import DRILL_MARKS_NO_DRILL_SHAPE  # pylint: disable=import-error
@@ -39,6 +41,44 @@ try:
     NO_DRILL_SHAPE = DRILL_MARKS_NO_DRILL_SHAPE
 except ImportError:
     NO_DRILL_SHAPE = PCB_PLOT_PARAMS.NO_DRILL_SHAPE
+
+try:
+    from pcbnew import PAD_ATTRIB_NPTH  # pylint: disable=import-error
+except ImportError:
+    PAD_ATTRIB_NPTH = 3
+
+# JLC rejects BOM rows whose total length exceeds 2048 characters. Leave 128
+# characters of headroom for Comment, Footprint, LCSC, and Quantity columns.
+_BOM_DESIGNATOR_MAX_LEN = 1920
+
+
+def _is_soldered_pad(pad) -> bool:
+    """Return True for soldered copper: not an NPTH hole, not a paste-only pad."""
+    try:
+        return pad.GetAttribute() != PAD_ATTRIB_NPTH and pad.IsOnCopperLayer()
+    except AttributeError:
+        return True
+
+
+def split_bom_designators(designators: list, max_len: int = _BOM_DESIGNATOR_MAX_LEN) -> list:
+    """Split reference designators into chunks whose joined string fits within *max_len*."""
+    if not designators:
+        return []
+    chunks = []
+    current = []
+    current_len = 0
+    for ref in designators:
+        added = len(ref) if not current else len(ref) + 1
+        if current and current_len + added > max_len:
+            chunks.append(current)
+            current = [ref]
+            current_len = len(ref)
+        else:
+            current.append(ref)
+            current_len += added
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 class Fabrication:
@@ -159,9 +199,11 @@ class Fabrication:
         return position
 
     def get_position(self, footprint):
-        """Calculate position based on center of bounding box."""
+        """Calculate position based on center of the soldered pads' bounding box."""
         try:
-            pads = footprint.Pads()
+            pads = [pad for pad in footprint.Pads() if _is_soldered_pad(pad)]
+            if not pads:
+                return footprint.GetPosition()
             bbox = pads[0].GetBoundingBox()
             for pad in pads:
                 bbox.Merge(pad.GetBoundingBox())
@@ -237,19 +279,22 @@ class Fabrication:
             ("MaskTop", F_Mask, "Mask top"),
             ("PasteTop", F_Paste, "Paste top"),
         ]
+        # Silkscreen needs no copper under it, so JLCPCB prints a bottom legend
+        # even on a board with a single copper layer.
+        plot_plan_bottom_silk = ("SilkBottom", B_SilkS, "Silk bottom")
         plot_plan_bottom = [
             ("CuBottom", B_Cu, "Bottom layer"),
-            ("SilkBottom", B_SilkS, "Silk bottom"),
+            plot_plan_bottom_silk,
             ("MaskBottom", B_Mask, "Mask bottom"),
-            ("EdgeCuts", Edge_Cuts, "Edges"),
             ("PasteBottom", B_Paste, "Paste bottom"),
         ]
+        plot_plan_edges = [("EdgeCuts", Edge_Cuts, "Edges")]
 
         plot_plan = []
 
-        # Single sided PCB
+        # Single sided PCB: omit bottom copper, mask and paste
         if layer_count == 1:
-            plot_plan = plot_plan_top + plot_plan_bottom[-2:]
+            plot_plan = plot_plan_top + [plot_plan_bottom_silk]
         # Double sided PCB
         elif layer_count == 2:
             plot_plan = plot_plan_top + plot_plan_bottom
@@ -267,6 +312,8 @@ class Fabrication:
                 ]
                 + plot_plan_bottom
             )
+
+        plot_plan = plot_plan + plot_plan_edges
 
         # Add all JLC prefixed layers - layers must have "JLC_" in their name
         jlc_layers_to_plot = []
@@ -298,7 +345,8 @@ class Fabrication:
         offset = self.board.GetDesignSettings().GetAuxOrigin()
         mergeNPTH = False
         drlwriter.SetOptions(mirror, minimalHeader, offset, mergeNPTH)
-        drlwriter.SetFormat(False)
+        # JLCPCB expects Excellon drill data in metric units (mm).
+        drlwriter.SetFormat(True)
         genDrl = True
         genMap = True
         drlwriter.CreateDrillandMapFilesSet(self.gerberdir, genDrl, genMap)
@@ -340,6 +388,12 @@ class Fabrication:
             )
             footprints = sorted(self.board.Footprints(), key=lambda x: x.GetReference())
             for fp in footprints:
+                if get_is_dnp(fp):
+                    self.logger.info(
+                        "Component %s has 'Do not place' enabled: removing from CPL",
+                        fp.GetReference(),
+                    )
+                    continue
                 part = self.parent.store.get_part(fp.GetReference())
                 if not part:  # No matching part in the database, continue
                     continue
@@ -359,8 +413,8 @@ class Fabrication:
                         part["reference"],
                         part["value"],
                         part["footprint"],
-                        ToMM(position.x),
-                        ToMM(position.y) * -1,
+                        f"{ToMM(position.x):.6f}",
+                        f"{ToMM(position.y) * -1:.6f}",
                         self.fix_rotation(fp),
                         "top" if fp.GetLayer() == 0 else "bottom",
                     ]
@@ -375,42 +429,43 @@ class Fabrication:
         add_without_lcsc = self.parent.settings.get("gerber", {}).get(
             "lcsc_bom_cpl", True
         )
+        footprints = {fp.GetReference(): fp for fp in self.board.Footprints()}
         with open(
             os.path.join(self.outputdir, bomname), "w", newline="", encoding="utf-8"
         ) as csvfile:
             writer = csv.writer(csvfile, delimiter=",")
             writer.writerow(["Comment", "Designator", "Footprint", "LCSC", "Quantity"])
             for part in self.parent.store.read_bom_parts():
-                components = part["refs"].split(",")
-                for component in components:
-                    for fp in self.board.Footprints():
-                        if (
-                            fp.GetReference() == component
-                            and hasattr(fp, "IsDNP")
-                            and callable(fp.IsDNP)
-                            and fp.IsDNP()
-                        ):
-                            components.remove(component)
-                            part["refs"] = ",".join(components)
-                            self.logger.info(
-                                "Component %s has 'Do not place' enabled: removing from BOM",
-                                component,
-                            )
                 if not add_without_lcsc and not part["lcsc"]:
                     self.logger.info(
-                        "Component %s has no LCSC number assigned and the setting Add parts without LCSC is disabled: removing from BOM",
-                        component,
+                        "Components %s have no LCSC number assigned and the setting Add parts without LCSC is disabled: removing from BOM",
+                        part["refs"],
                     )
                     continue
-                writer.writerow(
-                    [
-                        part["value"],
-                        part["refs"],
-                        part["footprint"],
-                        part["lcsc"],
-                        len(components),
-                    ]
-                )
+                components = []
+                for component in part["refs"].split(","):
+                    if not component:
+                        continue
+                    fp = footprints.get(component)
+                    if get_is_dnp(fp):
+                        self.logger.info(
+                            "Component %s has 'Do not place' enabled: removing from BOM",
+                            component,
+                        )
+                        continue
+                    components.append(component)
+                if not components:
+                    continue
+                for chunk in split_bom_designators(components):
+                    writer.writerow(
+                        [
+                            part["value"],
+                            ",".join(chunk),
+                            part["footprint"],
+                            part["lcsc"],
+                            len(chunk),
+                        ]
+                    )
         self.logger.info(
             "Finished generating BOM file %s", os.path.join(self.outputdir, bomname)
         )

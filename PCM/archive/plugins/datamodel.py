@@ -239,6 +239,34 @@ class PartListDataModel(dv.PyDataViewModel):
         self.toggle_pos(item)
 
 
+def parse_price_value(value):
+    """Extract numeric unit price from a display string (supports ¥ / $ / plain numbers)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    match = re.search(r"(?:单价\s*)?[¥$]\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)", text)
+    if match:
+        try:
+            return float(match.group(1).replace(",", ""))
+        except ValueError:
+            return None
+    try:
+        val = float(text.replace(",", ""))
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
+def price_sort_key(value, ascending=True):
+    """Return a sort key that orders valid numeric prices first and blanks/errors last."""
+    price = parse_price_value(value)
+    if price is not None:
+        return (0, price if ascending else -price, "")
+    return (1, 0.0, ("" if value is None else str(value).strip()).casefold())
+
+
 class PartSelectorDataModel(dv.PyDataViewModel):
     """Datamodel for use with the DataViewCtrl of the partselector modal window."""
 
@@ -321,9 +349,14 @@ class PartSelectorDataModel(dv.PyDataViewModel):
         return True
 
     def Compare(self, item1, item2, column, ascending):
-        """Override to implement natural sorting."""
+        """Override to implement natural sorting (numeric for price column)."""
         val1 = self.GetValue(item1, column)
         val2 = self.GetValue(item2, column)
+
+        if column == self.columns["PRICE_COL"]:
+            key1 = price_sort_key(val1, ascending=ascending)
+            key2 = price_sort_key(val2, ascending=ascending)
+            return (key1 > key2) - (key1 < key2)
 
         key1 = self.natural_sort_key(val1)
         key2 = self.natural_sort_key(val2)

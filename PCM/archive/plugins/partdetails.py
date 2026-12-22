@@ -8,7 +8,7 @@ import wx  # pylint: disable=import-error
 import wx.dataview  # pylint: disable=import-error
 
 from .helpers import HighResWxSize, loadBitmapScaled
-from .lcsc_api import LCSC_API
+from .lcsc_api import LCSC_API, extract_szlcsc_datasheet
 
 
 class PartDetailsDialog(wx.Dialog):
@@ -157,10 +157,14 @@ class PartDetailsDialog(wx.Dialog):
     def get_scaled_bitmap(self, url, width, height):
         """Download a picture from a URL and convert it into a wx Bitmap."""
         io_bytes = self.lcsc_api.download_bitmap(url)
+        if not io_bytes:
+            return None
         image = wx.Image(io_bytes)
+        if not image.IsOk():
+            return None
         image = image.Scale(width, height, wx.IMAGE_QUALITY_HIGH)
         result = wx.Bitmap(image)
-        return result
+        return result if result.IsOk() else None
 
     def get_part_data(self):
         """Get part data from API and parse it into the table, set picture and PDF link."""
@@ -195,10 +199,14 @@ class PartDetailsDialog(wx.Dialog):
                 if val is not None:
                     self.data_list.AppendItem([v, str(val)])
 
-            prices = vo.get("productPriceList", [])
+            prices = vo.get("productPriceList") or []
             for p in prices:
+                if not isinstance(p, dict):
+                    continue
                 start = p.get("spuStartNumber") or p.get("number", 1)
-                price_val = p.get("productPrice", 0)
+                price_val = p.get("productPrice")
+                if price_val is None:
+                    continue
                 self.data_list.AppendItem([f"Price for >{start}", f"¥{price_val}"])
 
             picture = vo.get("bigImageUrl") or vo.get("breviaryImageUrl") or ""
@@ -206,17 +214,17 @@ class PartDetailsDialog(wx.Dialog):
                 if picture.startswith("//"):
                     picture = "https:" + picture
                 try:
-                    self.image.SetBitmap(
-                        self.get_scaled_bitmap(
-                            picture,
-                            int(200 * self.parent.scale_factor),
-                            int(200 * self.parent.scale_factor),
-                        )
+                    bmp = self.get_scaled_bitmap(
+                        picture,
+                        int(200 * self.parent.scale_factor),
+                        int(200 * self.parent.scale_factor),
                     )
-                except Exception:
-                    pass
+                    if bmp is not None:
+                        self.image.SetBitmap(bmp)
+                except Exception as exc:
+                    self.logger.warning("Part image decode failed for %s: %s", self.part, exc)
 
-            _pdfurl = vo.get("pdfUrl", "")
+            _pdfurl = extract_szlcsc_datasheet(vo)
             _pageurl = f"https://item.szlcsc.com/{vo.get('productId')}.html" if vo.get("productId") else ""
 
         else:
@@ -306,13 +314,17 @@ class PartDetailsDialog(wx.Dialog):
                 picture = (
                     f"https://jlcpcb.com/api/file/downloadByFileSystemAccessId/{imageId}"
                 )
-            self.image.SetBitmap(
-                self.get_scaled_bitmap(
-                    picture,
-                    int(200 * self.parent.scale_factor),
-                    int(200 * self.parent.scale_factor),
-                )
-            )
+            if picture:
+                try:
+                    bmp = self.get_scaled_bitmap(
+                        picture,
+                        int(200 * self.parent.scale_factor),
+                        int(200 * self.parent.scale_factor),
+                    )
+                    if bmp is not None:
+                        self.image.SetBitmap(bmp)
+                except Exception as exc:
+                    self.logger.warning("Part image decode failed for %s: %s", self.part, exc)
             _pdfurl = result["data"].get("data", {}).get("dataManualUrl")
             _pageurl = result["data"].get("data", {}).get("lcscGoodsUrl")
 

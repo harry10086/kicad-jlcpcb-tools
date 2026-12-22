@@ -73,13 +73,15 @@ jobs:
 
           pkg = pkgs["packages"][0]
           new_ver = {
-              "version":         version,
-              "status":          "testing",
-              "kicad_version":   "6.0",
-              "download_sha256": sha256,
-              "download_size":   dl_size,
-              "download_url":    dl_url,
-              "install_size":    inst_size
+              "version":           version,
+              "status":            "testing",
+              "kicad_version":     "8.0",
+              "kicad_version_max": "10.0",
+              "runtime":           "swig",
+              "download_sha256":   sha256,
+              "download_size":     dl_size,
+              "download_url":      dl_url,
+              "install_size":      inst_size
           }
           pkg["versions"] = [new_ver] + [
               v for v in pkg.get("versions", []) if v["version"] != version

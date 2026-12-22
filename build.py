@@ -57,7 +57,7 @@ def build_plugin(version):
         meta_data = f.read()
 
     meta_data = meta_data.replace("VERSION_HERE", version)
-    meta_data = meta_data.replace('"kicad_version": "6.0",', '"kicad_version": "6.0"')
+    meta_data = meta_data.replace('"runtime": "swig",', '"runtime": "swig"')
 
     lines = meta_data.split("\n")
     lines = [line for line in lines if "SHA256_HERE" not in line and "DOWNLOAD_SIZE_HERE" not in line and "DOWNLOAD_URL_HERE" not in line and "INSTALL_SIZE_HERE" not in line]

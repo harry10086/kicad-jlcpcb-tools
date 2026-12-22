@@ -119,6 +119,8 @@ def get_lcsc_value(fp):
 
 def set_lcsc_value(fp, lcsc: str):
     """Set an lcsc number to the first matching propertie of the footprint, use LCSC as property name if not found."""
+    if not fp:
+        return
     lcsc_field = None
     for field in fp.GetFields():
         if re.match(r"lcsc|jlc", field.GetName(), re.IGNORECASE) and re.match(
@@ -126,12 +128,17 @@ def set_lcsc_value(fp, lcsc: str):
         ):
             lcsc_field = field
 
-    if lcsc_field:
-        fp.SetField(lcsc_field.GetName(), lcsc)
-        field = fp.GetFieldByName(lcsc_field.GetName())
+    field_name = lcsc_field.GetName() if lcsc_field else "LCSC"
+    fp.SetField(field_name, lcsc)
+
+    field = None
+    if hasattr(fp, "GetFieldByName"):
+        field = fp.GetFieldByName(field_name)
     else:
-        fp.SetField("LCSC", lcsc)
-        field = fp.GetFieldByName("LCSC")
+        for candidate in fp.GetFields():
+            if candidate.GetName() == field_name:
+                field = candidate
+                break
 
     if field:
         field.SetVisible(False)
@@ -143,15 +150,29 @@ def set_lcsc_value(fp, lcsc: str):
             pass
 
 
-def get_valid_footprints(board):
-    """Get all footprints that have a valid reference.
+def iter_board_items(container):
+    """Yield concrete board items from a pcbnew container (SWIG 4.5 compatible)."""
+    try:
+        items = list(container)
+    except AttributeError:
+        items = []
+        for index in range(len(container)):
+            item = container[index]
+            cast = getattr(item, "Cast", None)
+            items.append(cast() if callable(cast) else item)
+    return iter(items)
 
-    Drop all REF** for example
-    Drop kibuzzard footprints (length check)
-    """
+
+def get_is_dnp(fp) -> bool:
+    """Return True if a footprint is marked 'Do not place' (DNP)."""
+    return bool(fp and hasattr(fp, "IsDNP") and callable(fp.IsDNP) and fp.IsDNP())
+
+
+def get_valid_footprints(board):
+    """Get all footprints that have a valid reference."""
     footprints = []
     for fp in board.GetFootprints():
-        if re.match(r"[\w\d-]+", fp.GetReference()) and len(fp.GetReference()) < 8:
+        if re.match(r"[\w\d-]+", fp.GetReference()):
             footprints.append(fp)
     return footprints
 

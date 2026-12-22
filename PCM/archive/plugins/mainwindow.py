@@ -31,6 +31,7 @@ from .helpers import (
     GetScaleFactor,
     HighResWxSize,
     getVersion,
+    iter_board_items,
     loadBitmapScaled,
     set_lcsc_value,
     toggle_exclude_from_bom,
@@ -577,6 +578,9 @@ class JLCPCBTools(wx.Dialog):
                 self.store.set_stock(reference, stock_str)
                 board = self.pcbnew.GetBoard()
                 fp = board.FindFootprintByReference(reference)
+                if fp is None:
+                    self.logger.warning(f"assign_parts: footprint {reference} not found on board")
+                    continue
 
                 # Write LCSC number to board footprint (wrapped in try/except to avoid breaking UI update)
                 try:
@@ -779,7 +783,8 @@ class JLCPCBTools(wx.Dialog):
             for item in self.footprint_list.GetSelections():
                 ref = self.partlist_data_model.get_reference(item)
                 fp = self.pcbnew.GetBoard().FindFootprintByReference(ref)
-                fp.SetSelected()
+                if fp is not None:
+                    fp.SetSelected()
             # cause pcbnew to refresh the board with the changes to the selected footprint(s)
             self.pcbnew.Refresh()
 
@@ -804,6 +809,8 @@ class JLCPCBTools(wx.Dialog):
             ref = self.partlist_data_model.get_reference(item)
             board = self.pcbnew.GetBoard()
             fp = board.FindFootprintByReference(ref)
+            if fp is None:
+                continue
             bom = toggle_exclude_from_bom(fp)
             pos = toggle_exclude_from_pos(fp)
             self.store.set_bom(ref, int(bom))
@@ -816,6 +823,8 @@ class JLCPCBTools(wx.Dialog):
             ref = self.partlist_data_model.get_reference(item)
             board = self.pcbnew.GetBoard()
             fp = board.FindFootprintByReference(ref)
+            if fp is None:
+                continue
             bom = toggle_exclude_from_bom(fp)
             self.store.set_bom(ref, int(bom))
             self.partlist_data_model.toggle_bom(item)
@@ -826,6 +835,8 @@ class JLCPCBTools(wx.Dialog):
             ref = self.partlist_data_model.get_reference(item)
             board = self.pcbnew.GetBoard()
             fp = board.FindFootprintByReference(ref)
+            if fp is None:
+                continue
             pos = toggle_exclude_from_pos(fp)
             self.store.set_pos(ref, int(pos))
             self.partlist_data_model.toggle_pos(item)
@@ -935,7 +946,9 @@ class JLCPCBTools(wx.Dialog):
     def count_order_number_placeholders(self):
         """Count the JLC order/serial number placeholders."""
         count = 0
-        for drawing in self.pcbnew.GetBoard().GetDrawings():
+        board = self.pcbnew.GetBoard()
+        drawings = board.Drawings() if hasattr(board, "Drawings") else board.GetDrawings()
+        for drawing in iter_board_items(drawings):
             if drawing.IsOnLayer(kicad_pcbnew.F_SilkS) or drawing.IsOnLayer(
                 kicad_pcbnew.B_SilkS
             ):
@@ -953,7 +966,11 @@ class JLCPCBTools(wx.Dialog):
                     and drawing.GetShape() == kicad_pcbnew.S_RECT
                 ):
                     try:
-                        if hasattr(drawing, "IsFilled") and not drawing.IsFilled():
+                        is_filled = (
+                            (hasattr(drawing, "IsFilled") and drawing.IsFilled())
+                            or (hasattr(drawing, "IsSolidFill") and drawing.IsSolidFill())
+                        )
+                        if not is_filled:
                             continue
                     except Exception:
                         pass
