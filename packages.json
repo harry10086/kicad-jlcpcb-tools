@@ -25,6 +25,17 @@
             },
             "versions": [
                 {
+                    "version": "3.9.4",
+                    "status": "testing",
+                    "kicad_version": "8.0",
+                    "kicad_version_max": "10.0",
+                    "runtime": "swig",
+                    "download_sha256": "8abcf670ea4b8d104dd76dc00eacf1b509053413265241c2dced9b7924bd4d86",
+                    "download_size": 209634,
+                    "download_url": "https://github.com/harry10086/kicad-jlcpcb-tools/releases/download/v3.9.4/KiCAD-PCM-3.9.4.zip",
+                    "install_size": 626227
+                },
+                {
                     "version": "3.9.3",
                     "status": "testing",
                     "kicad_version": "6.0",

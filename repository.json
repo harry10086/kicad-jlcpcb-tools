@@ -8,8 +8,8 @@
     },
     "packages": {
         "url": "https://raw.githubusercontent.com/harry10086/kicad-jlcpcb-tools/main/packages.json",
-        "sha256": "3bd6f4e79e736e53b70668f7cc4c4336f9128e5bc083d38a402c9ace0fbf6e21",
-        "update_timestamp": 1781365139,
-        "update_time_utc": "2026-06-13 15:38:59"
+        "sha256": "48d6fc81072c73920f541b9fccebf09efe2cc9adecf5c7afad2cfc3cb197edb5",
+        "update_timestamp": 1797929801,
+        "update_time_utc": "2026-12-22 08:56:41"
     }
 }
