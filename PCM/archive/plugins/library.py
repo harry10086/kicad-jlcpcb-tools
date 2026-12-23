@@ -1,54 +1,22 @@
-"""Handle the JLCPCB parts database."""
+"""Manage plugin corrections, mappings, and online SZLCSC search."""
 
 import contextlib
-from enum import Enum
 import logging
 import os
 from pathlib import Path
 import sqlite3
-from threading import Thread
-import time
-from typing import NamedTuple
 
-import requests  # pylint: disable=import-error
-import wx  # pylint: disable=import-error
-
-from .events import (
-    DownloadCompletedEvent,
-    DownloadProgressEvent,
-    DownloadStartedEvent,
-    MessageEvent,
-)
-from .helpers import PLUGIN_PATH, dict_factory, natural_sort_collation
-from .unzip_parts import unzip_parts
-
-
-class PartsDatabaseInfo(NamedTuple):
-    """Information about the parts database."""
-
-    last_update: str
-    size: int
-    part_count: int
-
-
-class LibraryState(Enum):
-    """The various states of the library."""
-
-    INITIALIZED = 0
-    UPDATE_NEEDED = 1
-    DOWNLOAD_RUNNING = 2
+from .helpers import PLUGIN_PATH
+from .lcsc_api import LCSC_API
 
 
 class Library:
-    """A storage class to get data from a sqlite database and write it back."""
+    """Manage local corrections/mappings SQLite stores and SZLCSC online search."""
 
     def __init__(self, parent):
         self.logger = logging.getLogger(__name__)
         self.parent = parent
-        self.order_by = "LCSC Part"
-        self.order_dir = "ASC"
         self.datadir = os.path.join(PLUGIN_PATH, "jlcpcb")
-        self.partsdb_file = os.path.join(self.datadir, "parts-fts5.db")
         self.rotationsdb_file = os.path.join(self.datadir, "rotations.db")
         self.localcorrectionsdb_file = os.path.join(
             self.parent.project_path, "jlcpcb", "project.db"
@@ -60,17 +28,14 @@ class Library:
             else self.localcorrectionsdb_file
         )
         self.mappingsdb_file = os.path.join(self.datadir, "mappings.db")
-        self.state = None
-        self.category_map = {}
 
-        self.logger.debug("partsdb_file %s", self.partsdb_file)
         self.logger.debug("sqlite.sqlite_version %s", sqlite3.sqlite_version)
 
         self.setup()
         self.check_library()
 
     def setup(self):
-        """Check if folders and database exist, setup if not."""
+        """Check if data directory exists, create it if not."""
         if not os.path.isdir(self.datadir):
             self.logger.info(
                 "Data directory '%s' does not exist and will be created.", self.datadir
@@ -80,20 +45,7 @@ class Library:
             self.logger.info("Data directory '%s' exists, not creating", self.datadir)
 
     def check_library(self):
-        """Check if the database files exists, if not trigger update / create database."""
-        use_szlcsc_online = self.parent.settings.get("general", {}).get("szlcsc_online_search", True)
-
-        if (
-            not os.path.isfile(self.partsdb_file)
-            or os.path.getsize(self.partsdb_file) == 0
-        ):
-            if use_szlcsc_online:
-                self.logger.info("Using online SZLCSC search. Parts DB missing but update not required.")
-                self.state = LibraryState.INITIALIZED
-            else:
-                self.state = LibraryState.UPDATE_NEEDED
-        else:
-            self.state = LibraryState.INITIALIZED
+        """Ensure corrections and mappings tables exist."""
         if (
             not os.path.isfile(self.correctionsdb_file)
             or os.path.getsize(self.correctionsdb_file) == 0
@@ -105,14 +57,12 @@ class Library:
             or os.path.getsize(self.mappingsdb_file) == 0
         ):
             self.create_mapping_table()
-            self.migrate_mappings()
 
     def uses_global_correction_database(self):
         """Check if there is a board specific corrections database or not.
 
         Returns True if the global database is used.
         """
-
         try:
             with (
                 contextlib.closing(
@@ -130,11 +80,8 @@ class Library:
         except sqlite3.OperationalError:
             return True
 
-        return True
-
     def switch_to_global_correction_database(self, use_global):
-        """Switches to global or board local database."""
-
+        """Switch between global and board local corrections database."""
         currently_using_global = (
             self.correctionsdb_file == self.globalcorrectionsdb_file
         )
@@ -161,155 +108,12 @@ class Library:
             for regex, rotation, offset in global_corrections:
                 self.insert_correction_data(regex, rotation, offset)
 
-    def set_order_by(self, n):
-        """Set which value we want to order by when getting data from the database."""
-        order_by = [
-            "LCSC Part",
-            "MFR.Part",
-            "Package",
-            "Solder Joint",
-            "Library Type",
-            "Stock",
-            "Manufacturer",
-            "Description",
-            "Price",
-        ]
-        if self.order_by == order_by[n] and self.order_dir == "ASC":
-            self.order_dir = "DESC"
-        else:
-            self.order_by = order_by[n]
-            self.order_dir = "ASC"
-
     def search(self, parameters, page=1):
-        """Search the database for parts that meet the given parameters."""
-        use_szlcsc_online = self.parent.settings.get("general", {}).get("szlcsc_online_search", True)
-        if use_szlcsc_online:
-            return self.online_search(parameters, page)
-
-        # skip searching if there are no keywords and the part number
-        # field is empty as there are too many parts for the search
-        # to reasonbly show the desired part
-        if parameters["keyword"] == "" and (
-            "part_no" not in parameters or parameters["part_no"] == ""
-        ):
-            return []
-
-        # Note: this must mach the widget order in PartSelectorDialog init and
-        # populate_part_list in parselector.py
-        columns = [
-            "LCSC Part",
-            "MFR.Part",
-            "Package",
-            "Solder Joint",
-            "Library Type",
-            "Stock",
-            "Manufacturer",
-            "Description",
-            "Price",
-            "First Category",
-        ]
-        s = ",".join(f'"{c}"' for c in columns)
-        query = f"SELECT {s} FROM parts WHERE "
-
-        match_chunks = []
-        like_chunks = []
-
-        query_chunks = []
-
-        # Build 'match_chunks' and 'like_chunks' arrays
-        #
-        # FTS5 (https://www.sqlite.org/fts5.html) has a substring limit of
-        # at least 3 characters.
-        # 'Substrings consisting of fewer than 3 unicode characters do not
-        #  match any rows when used with a full-text query'
-        #
-        # However, they will still match with a LIKE.
-        #
-        # So extract out the <3 character strings and add a 'LIKE' term
-        # for each of those.
-        if parameters["keyword"] != "":
-            keywords = parameters["keyword"].split(" ")
-            match_keywords_intermediate = []
-            for w in keywords:
-                # skip over empty keywords
-                if w != "":
-                    if len(w) < 3:  # LIKE entry
-                        kw = f"description LIKE '%{w}%'"
-                        like_chunks.append(kw)
-                    else:  # MATCH entry
-                        kw = f'"{w}"'
-                        match_keywords_intermediate.append(kw)
-            if match_keywords_intermediate:
-                match_entry = " AND ".join(match_keywords_intermediate)
-                match_chunks.append(f"{match_entry}")
-
-        if "manufacturer" in parameters and parameters["manufacturer"] != "":
-            p = parameters["manufacturer"]
-            match_chunks.append(f'"Manufacturer":"{p}"')
-        if "package" in parameters and parameters["package"] != "":
-            p = parameters["package"]
-            match_chunks.append(f'"Package":"{p}"')
-        if (
-            "category" in parameters
-            and parameters["category"] != ""
-            and parameters["category"] != "All"
-        ):
-            p = parameters["category"]
-            match_chunks.append(f'"First Category":"{p}"')
-        if "subcategory" in parameters and parameters["subcategory"] != "":
-            p = parameters["subcategory"]
-            match_chunks.append(f'"Second Category":"{p}"')
-        if "part_no" in parameters and parameters["part_no"] != "":
-            p = parameters["part_no"]
-            match_chunks.append(f'"MFR.Part":"{p}"')
-        if "solder_joints" in parameters and parameters["solder_joints"] != "":
-            p = parameters["solder_joints"]
-            match_chunks.append(f'"Solder Joint":"{p}"')
-
-        library_types = []
-        if parameters["basic"]:
-            library_types.append('"Basic"')
-        if parameters["extended"]:
-            library_types.append('"Extended"')
-        if parameters["preferred"]:
-            library_types.append('"Preferred"')
-        if library_types:
-            query_chunks.append(f'"Library Type" IN ({",".join(library_types)})')
-
-        if parameters["stock"]:
-            query_chunks.append('"Stock" > "0"')
-
-        if not match_chunks and not like_chunks and not query_chunks:
-            return []
-
-        if match_chunks:
-            query += "parts MATCH '"
-            query += " AND ".join(match_chunks)
-            query += "'"
-
-        if like_chunks:
-            if match_chunks:
-                query += " AND "
-            query += " AND ".join(like_chunks)
-
-        if query_chunks:
-            if match_chunks or like_chunks:
-                query += " AND "
-            query += " AND ".join(query_chunks)
-
-        query += f' ORDER BY "{self.order_by}" COLLATE naturalsort {self.order_dir}'
-        query += " LIMIT 1000"
-
-        self.logger.debug("query '%s'", query)
-
-        with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con:
-            con.create_collation("naturalsort", natural_sort_collation)
-            with con as cur:
-                return cur.execute(query).fetchall()
+        """Search parts using the SZLCSC online API."""
+        return self.online_search(parameters, page)
 
     def online_search(self, parameters, page=1):
         """Search using the SZLCSC online API."""
-        from .lcsc_api import LCSC_API
         api = LCSC_API()
 
         keyword_parts = []
@@ -324,7 +128,7 @@ class Library:
 
         res = api.search_szlcsc(keyword=search_kw, page=page, page_size=30)
         if not res.get("success"):
-            self.logger.error(f"SZLCSC API Error: {res.get('msg')}")
+            self.logger.error("SZLCSC API Error: %s", res.get("msg"))
             return []
 
         results = []
@@ -341,25 +145,11 @@ class Library:
                 str(item.get("price", "") or ""),
                 item.get("category", ""),
                 item.get("url", ""),
-                item.get("datasheet", "")
+                item.get("datasheet", ""),
             ]
             results.append(row)
 
         return results
-
-    def delete_parts_table(self):
-        """Delete the parts table."""
-        with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con, con as cur:
-            cur.execute("DROP TABLE IF EXISTS parts")
-            cur.commit()
-
-    def create_meta_table(self):
-        """Create the meta table."""
-        with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con, con as cur:
-            cur.execute(
-                "CREATE TABLE IF NOT EXISTS meta ('filename', 'size', 'partcount', 'date', 'last_update')"
-            )
-            cur.commit()
 
     def create_correction_table(self):
         """Create the correction table."""
@@ -441,7 +231,7 @@ class Library:
             cur.commit()
 
     def get_mapping_data(self, footprint, value):
-        """Get the mapping data by its regex."""
+        """Get the mapping data by footprint and value."""
         with (
             contextlib.closing(sqlite3.connect(self.mappingsdb_file)) as con,
             con as cur,
@@ -485,7 +275,7 @@ class Library:
             cur.commit()
 
     def get_all_mapping_data(self):
-        """Get all mapping from the database."""
+        """Get all mappings from the database."""
         with (
             contextlib.closing(sqlite3.connect(self.mappingsdb_file)) as con,
             con as cur,
@@ -497,292 +287,33 @@ class Library:
                 ).fetchall()
             ]
 
-    def create_parts_table(self, columns):
-        """Create the parts table."""
-        with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con, con as cur:
-            cols = ",".join([f" '{c}'" for c in columns])
-            cur.execute(f"CREATE TABLE IF NOT EXISTS parts ({cols})")
-            cur.commit()
-
     def get_part_details(self, number: str) -> dict:
-        """Get the part details for a LCSC number."""
-        use_szlcsc_online = self.parent.settings.get("general", {}).get("szlcsc_online_search", True)
-        if use_szlcsc_online:
-            # First check the local project store cache if available
-            store = getattr(self.parent, "store", None)
-            if store:
-                cached = store.get_part_details_cache(number)
-                if cached:
-                    return {
-                        "lcsc": number,
-                        "stock": cached["stock"],
-                        "type": cached["type"],
-                        "part_no": "",
-                        "description": cached["description"],
-                        "package": "",
-                        "category": ""
-                    }
-
-            # Try offline DB if it exists as fallback
-            part_info = {}
-            if os.path.isfile(self.partsdb_file) and os.path.getsize(self.partsdb_file) > 0:
-                with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con:
-                    con.row_factory = dict_factory
-                    cur = con.cursor()
-                    query = """SELECT "LCSC Part" AS lcsc, "Stock" AS stock, "Library Type" AS type,
-                        "MFR.Part" as part_no, "Description" as description, "Package" as package,
-                        "First Category" as category
-                        FROM parts WHERE parts MATCH :number"""
-                    cur.execute(query, {"number": f'"{number}"'})
-                    part_info = next((n for n in cur.fetchall() if n["lcsc"] == number), {})
-
-            if not part_info:
-                # Provide a basic dict so it doesn't fail
-                part_info = {"lcsc": number, "stock": "", "type": "", "part_no": "", "description": "", "package": "", "category": ""}
-            return part_info
-
-        with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con:
-            con.row_factory = dict_factory
-            cur = con.cursor()
-            query = """SELECT "LCSC Part" AS lcsc, "Stock" AS stock, "Library Type" AS type,
-                "MFR.Part" as part_no, "Description" as description, "Package" as package,
-                "First Category" as category
-                FROM parts WHERE parts MATCH :number"""
-            cur.execute(query, {"number": f'"{number}"'})
-            return next((n for n in cur.fetchall() if n["lcsc"] == number), {})
-
-    def update(self):
-        """Update the sqlite parts database from the JLCPCB CSV."""
-        if self.state == LibraryState.DOWNLOAD_RUNNING:
-            self.logger.warning("Database download is already in progress, skipping.")
-            return
-        Thread(target=self.download).start()
-
-    def download(self):
-        """Actual worker thread that downloads and imports the parts data."""
-        self.state = LibraryState.DOWNLOAD_RUNNING
-        start = time.time()
-        wx.PostEvent(self.parent, DownloadStartedEvent())
-
-        # Define basic variables
-        url_stub = "https://bouni.github.io/kicad-jlcpcb-tools/"
-        cnt_file = "chunk_num_fts5.txt"
-        progress_file = os.path.join(self.datadir, "progress.txt")
-        chunk_file_stub = "parts-fts5.db.zip."
-        completed_chunks = set()
-
-        # Check if there is a progress file
-        if os.path.exists(progress_file):
-            with open(progress_file) as f:
-                # Read completed chunk indices from the progress file
-                completed_chunks = {int(line.strip()) for line in f.readlines()}
-
-        # Get the total number of chunks to download
-        try:
-            r = requests.get(
-                url_stub + cnt_file, allow_redirects=True, stream=True, timeout=300
-            )
-            if r.status_code != requests.codes.ok:
-                wx.PostEvent(
-                    self.parent,
-                    MessageEvent(
-                        title="HTTP GET Error",
-                        text=f"Failed to fetch count of database parts, error code {r.status_code}\n"
-                        + "URL was:\n"
-                        f"'{url_stub + cnt_file}'",
-                        style="error",
-                    ),
-                )
-                self.state = LibraryState.INITIALIZED
-                return
-
-            total_chunks = int(r.text)
-        except Exception as e:
-            wx.PostEvent(
-                self.parent,
-                MessageEvent(
-                    title="Download Error",
-                    text=f"Failed to fetch database chunk count, {e}",
-                    style="error",
-                ),
-            )
-            self.state = LibraryState.INITIALIZED
-            return
-
-        # Re-download incomplete or missing chunks
-        for i in range(total_chunks):
-            chunk_index = i + 1
-            chunk_file = chunk_file_stub + f"{chunk_index:03}"
-            chunk_path = os.path.join(self.datadir, chunk_file)
-
-            # Check if the chunk is logged as completed but the file might be incomplete
-            if chunk_index in completed_chunks:
-                if os.path.exists(chunk_path):
-                    # Validate the size of the chunk file
-                    try:
-                        expected_size = int(
-                            requests.head(
-                                url_stub + chunk_file, timeout=300
-                            ).headers.get("Content-Length", 0)
-                        )
-                        actual_size = os.path.getsize(chunk_path)
-                        if actual_size == expected_size:
-                            self.logger.debug(
-                                "Skipping already downloaded and validated chunk %d.",
-                                chunk_index,
-                            )
-                            continue
-                        else:
-                            self.logger.warning(
-                                "Chunk %d is incomplete, re-downloading.", chunk_index
-                            )
-                    except Exception as e:
-                        self.logger.warning(
-                            "Unable to validate chunk %d, re-downloading. Error: %s",
-                            chunk_index,
-                            e,
-                        )
-                else:
-                    self.logger.warning(
-                        "Chunk %d marked as completed but file is missing, re-downloading.",
-                        chunk_index,
-                    )
-
-            # Download the chunk
-            try:
-                with open(chunk_path, "wb") as f:
-                    r = requests.get(
-                        url_stub + chunk_file,
-                        allow_redirects=True,
-                        stream=True,
-                        timeout=300,
-                    )
-                    if r.status_code != requests.codes.ok:
-                        wx.PostEvent(
-                            self.parent,
-                            MessageEvent(
-                                title="Download Error",
-                                text=f"Failed to download chunk {chunk_index}, error code {r.status_code}\n"
-                                + "URL was:\n"
-                                f"'{url_stub + chunk_file}'",
-                                style="error",
-                            ),
-                        )
-                        self.state = LibraryState.INITIALIZED
-                        return
-
-                    size = int(r.headers.get("Content-Length", 0))
-                    self.logger.debug(
-                        "Downloading chunk %d/%d (%.2f MB)",
-                        chunk_index,
-                        total_chunks,
-                        size / 1024 / 1024,
-                    )
-                    for data in r.iter_content(chunk_size=4096):
-                        f.write(data)
-                        progress = f.tell() / size * 100
-                        wx.PostEvent(self.parent, DownloadProgressEvent(value=progress))
-                    self.logger.debug("Chunk %d downloaded successfully.", chunk_index)
-
-                # Update progress file after successful download
-                with open(progress_file, "a") as f:
-                    f.write(f"{chunk_index}\n")
-
-            except Exception as e:
-                wx.PostEvent(
-                    self.parent,
-                    MessageEvent(
-                        title="Download Error",
-                        text=f"Failed to download chunk {chunk_index}, {e}",
-                        style="error",
-                    ),
-                )
-                self.state = LibraryState.INITIALIZED
-                return
-
-        # Delete progress file to indicate the download is complete
-        if os.path.exists(progress_file):
-            os.remove(progress_file)
-
-        # Combine and extract downloaded files
-        self.logger.debug("Combining and extracting zip part files...")
-        try:
-            unzip_parts(self.parent, self.datadir)
-        except Exception as e:
-            wx.PostEvent(
-                self.parent,
-                MessageEvent(
-                    title="Extract Error",
-                    text=f"Failed to combine and extract the JLCPCB database, {e}",
-                    style="error",
-                ),
-            )
-            self.state = LibraryState.INITIALIZED
-            return
-
-        # Check if the database file was successfully extracted
-        if not os.path.exists(self.partsdb_file):
-            wx.PostEvent(
-                self.parent,
-                MessageEvent(
-                    title="Download Error",
-                    text="Failed to extract the database file from the downloaded zip.",
-                    style="error",
-                ),
-            )
-            self.state = LibraryState.INITIALIZED
-            return
-
-        wx.PostEvent(self.parent, DownloadCompletedEvent())
-        end = time.time()
-        wx.PostEvent(
-            self.parent,
-            MessageEvent(
-                title="Success",
-                text=f"Successfully downloaded and imported the JLCPCB database in {end - start:.2f} seconds!",
-                style="info",
-            ),
-        )
-        self.state = LibraryState.INITIALIZED
-
-    def create_tables(self, headers):
-        """Create all tables."""
-        self.create_meta_table()
-        self.delete_parts_table()
-        self.create_parts_table(headers)
-        self.create_correction_table()
-        self.create_mapping_table()
-
-    @property
-    def categories(self):
-        """The primary categories in the database.
-
-        Caching the relatively small set of category and subcategory maps
-        gives a noticeable speed improvement over repeatedly reading the
-        information from the on-disk database.
-        """
-        if not self.category_map:
-            self.category_map.setdefault("", [])
-
-            # Populate the cache.
-            with (
-                contextlib.closing(sqlite3.connect(self.partsdb_file)) as con,
-                con as cur,
-            ):
-                for row in cur.execute(
-                    'SELECT * from categories ORDER BY UPPER("First Category"), UPPER("Second Category")'
-                ):
-                    self.category_map.setdefault(row[0], []).append(row[1])
-        tmp = list(self.category_map.keys())
-        tmp.insert(0, "All")
-        return tmp
-
-    def get_subcategories(self, category):
-        """Get the subcategories associated with the given category."""
-        return self.category_map[category]
+        """Get cached part details for an LCSC number from the project store."""
+        store = getattr(self.parent, "store", None)
+        if store:
+            cached = store.get_part_details_cache(number)
+            if cached:
+                return {
+                    "lcsc": number,
+                    "stock": cached["stock"],
+                    "type": cached["type"],
+                    "part_no": "",
+                    "description": cached["description"],
+                    "package": "",
+                    "category": "",
+                }
+        return {
+            "lcsc": number,
+            "stock": "",
+            "type": "",
+            "part_no": "",
+            "description": "",
+            "package": "",
+            "category": "",
+        }
 
     def migrate_corrections_from_rotation(self):
-        """Migrate existing rotations from rotation db to correction db."""
+        """Migrate existing rotations from legacy rotation db to correction db."""
         if not os.path.exists(self.rotationsdb_file):
             return
         with (
@@ -808,83 +339,9 @@ class Library:
                 )
                 os.remove(self.rotationsdb_file)
                 self.logger.debug("Deleted rotations database.")
-            except sqlite3.OperationalError:
-                return
-            except OSError:
-                return
-
-    def migrate_corrections_from_parts(self):
-        """Migrate existing rotations from parts db to correction db."""
-        with (
-            contextlib.closing(sqlite3.connect(self.partsdb_file)) as pdb,
-            contextlib.closing(sqlite3.connect(self.correctionsdb_file)) as rdb,
-            pdb as pcur,
-            rdb as rcur,
-        ):
-            try:
-                result = pcur.execute(
-                    "SELECT * FROM rotation ORDER BY regex ASC"
-                ).fetchall()
-                if not result:
-                    return
-                for r in result:
-                    rcur.execute(
-                        "INSERT INTO correction VALUES (?, ?, 0, 0)",
-                        (r[0], r[1]),
-                    )
-                    rcur.commit()
-                self.logger.debug(
-                    "Migrated %d rotations to separate database.", len(result)
-                )
-                pcur.execute("DROP TABLE IF EXISTS rotation")
-                pcur.commit()
-                self.logger.debug("Droped rotations table from parts database.")
-            except sqlite3.OperationalError:
+            except (sqlite3.OperationalError, OSError):
                 return
 
     def migrate_corrections(self):
-        """Migrate existing rotations from old rotation db and parts db to correction db."""
+        """Migrate existing rotations from legacy rotation db to correction db."""
         self.migrate_corrections_from_rotation()
-        self.migrate_corrections_from_parts()
-
-    def migrate_mappings(self):
-        """Migrate existing mappings from parts db to mappings db."""
-        with (
-            contextlib.closing(sqlite3.connect(self.partsdb_file)) as pdb,
-            contextlib.closing(sqlite3.connect(self.mappingsdb_file)) as mdb,
-            pdb as pcur,
-            mdb as mcur,
-        ):
-            try:
-                result = pcur.execute(
-                    "SELECT * FROM mapping ORDER BY footprint ASC"
-                ).fetchall()
-                if not result:
-                    return
-                for r in result:
-                    mcur.execute(
-                        "INSERT INTO mapping VALUES (?, ?)",
-                        (r[0], r[1]),
-                    )
-                    mcur.commit()
-                self.logger.debug(
-                    "Migrated %d mappings to sepetrate database.", len(result)
-                )
-                pcur.execute("DROP TABLE IF EXISTS mapping")
-                pcur.commit()
-                self.logger.debug("Droped mappings table from parts database.")
-            except sqlite3.OperationalError:
-                return
-
-    def get_parts_db_info(self) -> PartsDatabaseInfo | None:
-        """Retrieve the database information."""
-        with contextlib.closing(sqlite3.connect(self.partsdb_file)) as con, con as cur:
-            try:
-                meta = cur.execute(
-                    "SELECT last_update, size, partcount FROM meta"
-                ).fetchone()
-                if meta:
-                    return PartsDatabaseInfo(meta[0], meta[1], meta[2])
-                return None
-            except sqlite3.OperationalError:
-                return None

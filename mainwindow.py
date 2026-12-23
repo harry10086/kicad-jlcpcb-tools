@@ -1,12 +1,12 @@
 """Contains the main window of the plugin."""
 
 from contextlib import suppress
-from datetime import datetime as dt
 import json
 import logging
 import os
 import re
 import sys
+from threading import Thread
 import time
 
 import pcbnew as kicad_pcbnew
@@ -37,7 +37,8 @@ from .helpers import (
     toggle_exclude_from_bom,
     toggle_exclude_from_pos,
 )
-from .library import Library, LibraryState
+from .lcsc_api import LCSC_API, _parse_lceda_stock
+from .library import Library
 from .partdetails import PartDetailsDialog
 from .partmapper import PartMapperManagerDialog
 from .partselector import PartSelectorDialog
@@ -52,7 +53,7 @@ ID_GENERATE = 1000
 ID_LAYERS = 1001
 ID_CORRECTIONS = 1002
 ID_MAPPINGS = 1003
-ID_DOWNLOAD = 1004
+ID_REFRESH_LCSC = 1004
 ID_SETTINGS = 1005
 ID_SELECT_PART = 1006
 ID_REMOVE_LCSC_NUMBER = 1007
@@ -106,6 +107,8 @@ class JLCPCBTools(wx.Dialog):
         self.schematic_name = f"{self.board_name.split('.')[0]}.kicad_sch"
         self.hide_bom_parts = False
         self.hide_pos_parts = False
+        self._refreshing_lcsc = False
+        self._closing = False
         self.library: Library
         self.store: Store
         self.settings = {}
@@ -179,11 +182,11 @@ class JLCPCBTools(wx.Dialog):
 
         self.upper_toolbar.AddStretchableSpace()
 
-        self.download_button = self.upper_toolbar.AddTool(
-            ID_DOWNLOAD,
-            "下载数据库",
+        self.refresh_button = self.upper_toolbar.AddTool(
+            ID_REFRESH_LCSC,
+            "刷新元件信息",
             loadBitmapScaled("mdi-cloud-download-outline.png", self.scale_factor),
-            "下载离线元件数据库",
+            "从立创商城刷新所选元件（未选择时刷新全部）的库存、类型与描述",
         )
 
         self.correction_button = self.upper_toolbar.AddTool(
@@ -212,7 +215,7 @@ class JLCPCBTools(wx.Dialog):
         self.upper_toolbar.Realize()
 
         self.Bind(wx.EVT_TOOL, self.generate_fabrication_data, self.generate_button)
-        self.Bind(wx.EVT_TOOL, self.update_library, self.download_button)
+        self.Bind(wx.EVT_TOOL, self.refresh_lcsc_info, self.refresh_button)
         self.Bind(wx.EVT_TOOL, self.manage_corrections, self.correction_button)
         self.Bind(wx.EVT_TOOL, self.manage_mappings, self.mapping_button)
         self.Bind(wx.EVT_TOOL, self.manage_settings, self.settings_button)
@@ -508,16 +511,14 @@ class JLCPCBTools(wx.Dialog):
         """Initialize the library and populate the main window."""
         self.init_library()
         self.init_fabrication()
-        if self.library.state == LibraryState.UPDATE_NEEDED:
-            self.library.update()
-        else:
-            self.init_store()
+        self.init_store()
         self.library.create_mapping_table()
 
         self.logger.debug("kicad version: %s", kicad_pcbnew.GetBuildVersion())
 
     def quit_dialog(self, *_):
         """Destroy dialog on close."""
+        self._closing = True
         self.logger.info("quit_dialog()")
         root = logging.getLogger()
         with suppress(AttributeError):
@@ -531,30 +532,13 @@ class JLCPCBTools(wx.Dialog):
     def init_library(self):
         """Initialize the parts library."""
         self.library = Library(self)
-        meta = self.library.get_parts_db_info()
-        if meta is not None:
-            last_update = dt.fromisoformat(meta.last_update).strftime("%Y-%m-%d %H:%M")
-            self.SetTitle(
-                f"JLCPCB 工具 [ {getVersion()} ] | 离线数据库上次更新: {last_update}",
-            )
-            self.logger.debug(
-                "JLCPCB version %s, last database update %s, part count %d, size (bytes) %d",
-                getVersion(),
-                meta.last_update,
-                meta.part_count,
-                meta.size,
-            )
-        else:
-            self.SetTitle(
-                f"JLCPCB 工具 [ {getVersion()} ] | 离线数据库上次更新: 未找到数据库",
-            )
-            self.logger.debug("JLCPCB version %s, no parts db info found", getVersion())
+        self.SetTitle(f"JLCPCB 工具 [ {getVersion()} ]")
+        self.logger.debug("JLCPCB version %s (SZLCSC online mode)", getVersion())
 
     def init_store(self):
         """Initialize the store of part assignments."""
         self.store = Store(self, self.project_path, self.pcbnew.GetBoard())
-        if self.library.state == LibraryState.INITIALIZED:
-            self.populate_footprint_list()
+        self.populate_footprint_list()
 
     def init_fabrication(self):
         """Initialize the fabrication."""
@@ -882,10 +866,126 @@ class JLCPCBTools(wx.Dialog):
             dialog.ShowModal()
         finally:
             wx.EndBusyCursor()
+        self.populate_footprint_list()
 
-    def update_library(self, *_):
-        """Update the library from the JLCPCB CSV file."""
-        self.library.update()
+    def refresh_lcsc_info(self, *_):
+        """Fetch latest SZLCSC stock/type/description for all parts with LCSC numbers."""
+        if self._refreshing_lcsc:
+            self.logger.info("正在刷新元件信息，请稍候...")
+            return
+        if not self.store:
+            self.init_store()
+
+        selections = self.footprint_list.GetSelections()
+        target_lcsc = set()
+        if selections:
+            for item in selections:
+                lcsc = (self.partlist_data_model.get_lcsc(item) or "").strip().upper()
+                if lcsc:
+                    target_lcsc.add(lcsc)
+            if not target_lcsc:
+                self.logger.info("所选元件中没有已分配 LCSC 编号的元件。")
+                return
+            scope_label = "所选的"
+        else:
+            scope_label = "全部"
+
+        refs_by_lcsc = {}
+        for part in self.store.read_all():
+            lcsc = (part.get("lcsc") or "").strip().upper()
+            if not lcsc:
+                continue
+            if target_lcsc and lcsc not in target_lcsc:
+                continue
+            refs_by_lcsc.setdefault(lcsc, []).append(part["reference"])
+
+        if not refs_by_lcsc:
+            self.logger.info("当前工程没有已分配 LCSC 编号的元件。")
+            return
+
+        self._refreshing_lcsc = True
+        self.upper_toolbar.EnableTool(ID_REFRESH_LCSC, False)
+        self.gauge.SetValue(0)
+        total = len(refs_by_lcsc)
+        self.logger.info("开始从立创商城刷新%s %d 个唯一元件信息...", scope_label, total)
+
+        def worker():
+            api = LCSC_API()
+            ok = 0
+            failed = 0
+            # Batch-fetch Basic/Extended class and description in 1 request per 50 codes
+            pro_map = api.fetch_pro_lceda_batch(list(refs_by_lcsc.keys()))
+            for idx, (lcsc, refs) in enumerate(refs_by_lcsc.items(), 1):
+                if self._closing:
+                    break
+                pro_meta = pro_map.get(lcsc)
+                stock = None
+                part_type = pro_meta.get("type", "") if pro_meta else ""
+                description = pro_meta.get("description", "") if pro_meta else ""
+
+                res = api._query_lceda_search(lcsc, page=1, page_size=5)
+                if res.get("success"):
+                    for item in res.get("items") or []:
+                        if str(item.get("code", "")).strip().upper() == lcsc:
+                            stock = _parse_lceda_stock(item)
+                            if not description:
+                                description = item.get("name") or ""
+                            break
+
+                # Fallback to JLCPCB detail API for stock/type if LCEDA didn't return an exact hit
+                if stock is None:
+                    jlc = api.get_part_data(lcsc)
+                    if jlc.get("success"):
+                        jlc_data = jlc["data"].get("data") or {}
+                        stock = jlc_data.get("stockCount")
+                        if not part_type:
+                            lib_type = jlc_data.get("componentLibraryType")
+                            if lib_type == "base":
+                                part_type = "Basic"
+                            elif lib_type == "expand":
+                                part_type = "Extended"
+                        if not description:
+                            description = jlc_data.get("describe") or ""
+
+                if pro_meta or stock is not None:
+                    stock_val = stock if stock is not None else ""
+                    stock_str = str(stock_val)
+                    self.store.save_part_details_cache(
+                        lcsc, stock_val, part_type, description
+                    )
+                    for ref in refs:
+                        self.store.set_stock(ref, stock_str)
+                    ok += 1
+                else:
+                    self.logger.warning(
+                        "刷新 %s 失败: %s", lcsc, res.get("msg", "No exact match found")
+                    )
+                    failed += 1
+
+                pct = int(idx * 100 / total)
+                if not self._closing:
+                    wx.CallAfter(self.gauge.SetValue, pct)
+                if idx < total and not self._closing:
+                    time.sleep(0.15)
+
+            def finish():
+                self._refreshing_lcsc = False
+                if self._closing:
+                    return
+                self.upper_toolbar.EnableTool(ID_REFRESH_LCSC, True)
+                self.gauge.SetValue(0)
+                self.populate_footprint_list()
+                self.logger.info(
+                    "立创商城元件信息刷新完成：成功 %d，失败 %d（共 %d）。",
+                    ok,
+                    failed,
+                    total,
+                )
+
+            if not self._closing:
+                wx.CallAfter(finish)
+
+        Thread(target=worker, daemon=True).start()
 
     def manage_corrections(self, *_):
         """Manage corrections."""

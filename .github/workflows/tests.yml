@@ -12,12 +12,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
       - name: Install pytest
-        run: pip install pytest
-      - name: Install python packages
-        run: pip install .
+        run: pip install pytest requests
       - name: Run core tests
         working-directory: core
         run: pytest version.py
-      - name: Run common tests
-        working-directory: common
-        run: pytest
+      - name: Run unit tests
+        run: pytest tests/

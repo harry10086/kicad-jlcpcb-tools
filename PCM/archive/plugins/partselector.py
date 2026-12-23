@@ -502,25 +502,19 @@ class PartSelectorDialog(wx.Dialog):
         self.Update()
 
         start = time.time()
-        use_szlcsc_online = self.parent.settings.get("general", {}).get("szlcsc_online_search", True)
 
-        new_results = []
-        if use_szlcsc_online:
-            if self.current_page == 1:
-                res1 = self.parent.library.search(parameters, page=1)
-                res2 = self.parent.library.search(parameters, page=2)
-                new_results = res1 + res2
-                self.current_page = 2
-            else:
-                new_results = self.parent.library.search(parameters, page=self.current_page)
+        if self.current_page == 1:
+            res1 = self.parent.library.search(parameters, page=1)
+            res2 = self.parent.library.search(parameters, page=2)
+            new_results = res1 + res2
+            self.current_page = 2
+        else:
+            new_results = self.parent.library.search(parameters, page=self.current_page)
 
-            if new_results:
-                self.load_more_button.Enable()
-            else:
-                self.load_more_button.Disable()
+        if new_results:
+            self.load_more_button.Enable()
         else:
             self.load_more_button.Disable()
-            new_results = self.parent.library.search(parameters)
 
         self.current_search_results.extend(new_results)
 

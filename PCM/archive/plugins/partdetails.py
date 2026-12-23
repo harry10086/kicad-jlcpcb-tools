@@ -8,7 +8,11 @@ import wx  # pylint: disable=import-error
 import wx.dataview  # pylint: disable=import-error
 
 from .helpers import HighResWxSize, loadBitmapScaled
-from .lcsc_api import LCSC_API, extract_szlcsc_datasheet
+from .lcsc_api import (
+    LCSC_API,
+    extract_szlcsc_cache_fields,
+    extract_szlcsc_datasheet,
+)
 
 
 class PartDetailsDialog(wx.Dialog):
@@ -130,8 +134,9 @@ class PartDetailsDialog(wx.Dialog):
 
     def quit_dialog(self, *_):
         """Close the dialog."""
+        if self.IsModal():
+            self.EndModal(0)
         self.Destroy()
-        self.EndModal(0)
 
     def copy_to_clipboard(self, event):
         """Copy selected rows to clipboard."""
@@ -150,9 +155,13 @@ class PartDetailsDialog(wx.Dialog):
 
 
     def openpage(self, *_):
-        """Open the linked LCSC page for the part on button click."""
-        self.logger.info("opening LCSC page for %s", str(self.part))
-        webbrowser.open(str(self.pageurl))
+        """Open the linked LCSC page in the browser and close the dialog."""
+        if self.pageurl:
+            self.logger.info("opening LCSC page for %s", str(self.part))
+            webbrowser.open(str(self.pageurl))
+        else:
+            self.logger.warning("No LCSC page URL available for %s", str(self.part))
+        self.quit_dialog()
 
     def get_scaled_bitmap(self, url, width, height):
         """Download a picture from a URL and convert it into a wx Bitmap."""
@@ -167,166 +176,75 @@ class PartDetailsDialog(wx.Dialog):
         return result if result.IsOk() else None
 
     def get_part_data(self):
-        """Get part data from API and parse it into the table, set picture and PDF link."""
+        """Get part data from the SZLCSC API and parse it into the table, picture and PDF link."""
+        result = self.lcsc_api.get_part_data_szlcsc(self.part)
+        if not result.get("success"):
+            self.report_part_data_fetch_error(result.get("msg", "Unknown error"))
+            return
 
-        use_szlcsc = self.parent.settings.get("general", {}).get("szlcsc_online_search", True)
+        item = result["data"]
+        vo = item.get("productVO") or {}
 
-        if use_szlcsc:
-            result = self.lcsc_api.get_part_data_szlcsc(self.part)
-            if not result.get("success"):
-                self.report_part_data_fetch_error(result.get("msg", "Unknown error"))
-                return
-
-            item = result["data"]
-            vo = item.get("productVO") or {}
-
-            parameters = {
-                "productCode": "LCSC Part",
-                "productModel": "MFR.Part",
-                "productGradePlateName": "Brand",
-                "encapsulationModel": "Package",
-                "productType": "Category",
-                "productName": "Description",
-                "stockNumber": "Stock",
-            }
-
-            smt_label = vo.get("smtLabel", "")
-            if smt_label:
-                self.data_list.AppendItem(["Type", smt_label])
-
-            for k, v in parameters.items():
-                val = vo.get(k)
-                if val is not None:
-                    self.data_list.AppendItem([v, str(val)])
-
-            prices = vo.get("productPriceList") or []
-            for p in prices:
-                if not isinstance(p, dict):
-                    continue
-                start = p.get("spuStartNumber") or p.get("number", 1)
-                price_val = p.get("productPrice")
-                if price_val is None:
-                    continue
-                self.data_list.AppendItem([f"Price for >{start}", f"¥{price_val}"])
-
-            picture = vo.get("bigImageUrl") or vo.get("breviaryImageUrl") or ""
-            if picture:
-                if picture.startswith("//"):
-                    picture = "https:" + picture
-                try:
-                    bmp = self.get_scaled_bitmap(
-                        picture,
-                        int(200 * self.parent.scale_factor),
-                        int(200 * self.parent.scale_factor),
-                    )
-                    if bmp is not None:
-                        self.image.SetBitmap(bmp)
-                except Exception as exc:
-                    self.logger.warning("Part image decode failed for %s: %s", self.part, exc)
-
-            _pdfurl = extract_szlcsc_datasheet(vo)
-            _pageurl = f"https://item.szlcsc.com/{vo.get('productId')}.html" if vo.get("productId") else ""
-
-        else:
-            result = self.lcsc_api.get_part_data(self.part)
-            if not result.get("success"):
-                self.report_part_data_fetch_error(result.get("msg", "Unknown error"))
-                return
-
-            parameters = {
-                "componentCode": "Component Code",
-                "firstTypeNameEn": "Primary Category",
-                "secondTypeNameEn": "Secondary Category",
-                "componentBrandEn": "Brand",
-                "componentName": "Full Name",
-                "componentDesignator": "Designator",
-                "componentModelEn": "Model",
-                "componentSpecificationEn": "Specification",
-                "assemblyProcess": "Assembly Process",
-                "describe": "Description",
-                "matchedPartDetail": "Details",
-                "stockCount": "Stock",
-                "leastNumber": "Minimal Quantity",
-                "leastNumberPrice": "Minimum price",
-            }
-            parttype = result["data"].get("data", {}).get("componentLibraryType")
-            if parttype and parttype == "base":
-                self.data_list.AppendItem(["Type", "Basic"])
-            elif parttype and parttype == "expand":
-                self.data_list.AppendItem(["Type", "Extended"])
-            for k, v in parameters.items():
-                val = result["data"].get("data", {}).get(k)
-                if val:
-                    self.data_list.AppendItem([v, str(val)])
-            prices = result["data"].get("data", {}).get("jlcPrices", [])
-            if prices:
-                for price in prices:
-                    start = price.get("startNumber")
-                    end = price.get("endNumber")
-                    if end == -1:
-                        self.data_list.AppendItem(
-                            [
-                                f"JLC Price for >{start}",
-                                str(price.get("productPrice")),
-                            ]
-                        )
-                    else:
-                        self.data_list.AppendItem(
-                            [
-                                f"JLC Price for {start}-{end}",
-                                str(price.get("productPrice")),
-                            ]
-                        )
-            prices = result["data"].get("data", {}).get("prices", [])
-            if prices:
-                for price in prices:
-                    start = price.get("startNumber")
-                    end = price.get("endNumber")
-                    if end == -1:
-                        self.data_list.AppendItem(
-                            [
-                                f"LCSC Price for >{start}",
-                                str(price.get("productPrice")),
-                            ]
-                        )
-                    else:
-                        self.data_list.AppendItem(
-                            [
-                                f"LCSC Price for {start}-{end}",
-                                str(price.get("productPrice")),
-                            ]
-                        )
-            for attribute in result["data"].get("data", {}).get("attributes", []):
-                self.data_list.AppendItem(
-                    [
-                        attribute.get("attribute_name_en"),
-                        str(attribute.get("attribute_value_name")),
-                    ]
+        # Write fetched details back to the local project cache so the main list updates too
+        store = getattr(self.parent, "store", None)
+        if store is not None:
+            cache_fields = extract_szlcsc_cache_fields(vo)
+            try:
+                store.save_part_details_cache(
+                    self.part,
+                    cache_fields["stock"],
+                    cache_fields["type"],
+                    cache_fields["description"],
                 )
-            picture = result["data"].get("data", {}).get("minImage")
-            if picture:
-                # get the full resolution image instead of the thumbnail
-                picture = picture.replace("96x96", "900x900")
-                if picture.startswith("//"):
-                    picture = "https:" + picture
-            else:
-                imageId = result["data"].get("data", {}).get("productBigImageAccessId")
-                picture = (
-                    f"https://jlcpcb.com/api/file/downloadByFileSystemAccessId/{imageId}"
+            except Exception as exc:
+                self.logger.warning("Failed to update cache for %s: %s", self.part, exc)
+
+        parameters = {
+            "productCode": "LCSC Part",
+            "productModel": "MFR.Part",
+            "productGradePlateName": "Brand",
+            "encapsulationModel": "Package",
+            "productType": "Category",
+            "productName": "Description",
+            "stockNumber": "Stock",
+        }
+
+        smt_label = vo.get("smtLabel", "")
+        if smt_label:
+            self.data_list.AppendItem(["Type", smt_label])
+
+        for k, v in parameters.items():
+            val = vo.get(k)
+            if val is not None:
+                self.data_list.AppendItem([v, str(val)])
+
+        prices = vo.get("productPriceList") or []
+        for p in prices:
+            if not isinstance(p, dict):
+                continue
+            start = p.get("spuStartNumber") or p.get("number", 1)
+            price_val = p.get("productPrice")
+            if price_val is None:
+                continue
+            self.data_list.AppendItem([f"Price for >{start}", f"¥{price_val}"])
+
+        picture = vo.get("bigImageUrl") or vo.get("breviaryImageUrl") or ""
+        if picture:
+            if picture.startswith("//"):
+                picture = "https:" + picture
+            try:
+                bmp = self.get_scaled_bitmap(
+                    picture,
+                    int(200 * self.parent.scale_factor),
+                    int(200 * self.parent.scale_factor),
                 )
-            if picture:
-                try:
-                    bmp = self.get_scaled_bitmap(
-                        picture,
-                        int(200 * self.parent.scale_factor),
-                        int(200 * self.parent.scale_factor),
-                    )
-                    if bmp is not None:
-                        self.image.SetBitmap(bmp)
-                except Exception as exc:
-                    self.logger.warning("Part image decode failed for %s: %s", self.part, exc)
-            _pdfurl = result["data"].get("data", {}).get("dataManualUrl")
-            _pageurl = result["data"].get("data", {}).get("lcscGoodsUrl")
+                if bmp is not None:
+                    self.image.SetBitmap(bmp)
+            except Exception as exc:
+                self.logger.warning("Part image decode failed for %s: %s", self.part, exc)
+
+        _pdfurl = extract_szlcsc_datasheet(vo)
+        _pageurl = f"https://item.szlcsc.com/{vo.get('productId')}.html" if vo.get("productId") else ""
 
         if not self.pdfurl:
             self.pdfurl = _pdfurl

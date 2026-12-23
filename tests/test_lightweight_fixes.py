@@ -241,3 +241,117 @@ def test_datamodel_price_sort():
         "10 个元件: 单价 ¥0.008 / 合计 ¥0.08",
     ]
     assert sorted_desc[4:] == ["", "价格数据错误"]
+
+
+def test_extract_szlcsc_cache_fields():
+    import lcsc_api
+
+    vo_basic = {
+        "stockNumber": 12345,
+        "smtLabel": "SMT基础库",
+        "productName": "厚膜电阻 10kΩ",
+    }
+    assert lcsc_api.extract_szlcsc_cache_fields(vo_basic) == {
+        "stock": 12345,
+        "type": "Basic",
+        "description": "厚膜电阻 10kΩ",
+    }
+
+    vo_ext = {
+        "stockNumber": 50,
+        "smtLabel": "SMT扩展库",
+        "productName": "LDO 3.3V",
+    }
+    assert lcsc_api.extract_szlcsc_cache_fields(vo_ext) == {
+        "stock": 50,
+        "type": "Extended",
+        "description": "LDO 3.3V",
+    }
+
+    assert lcsc_api.extract_szlcsc_cache_fields(None) == {
+        "stock": 0,
+        "type": "",
+        "description": "",
+    }
+
+
+def test_parse_lceda_stock():
+    import lcsc_api
+
+    assert lcsc_api._parse_lceda_stock({"stockNumber": "39906", "splitRatio": 10}) == 399060
+    assert lcsc_api._parse_lceda_stock({"stockNumber": "43686", "splitRatio": 100}) == 4368600
+    assert lcsc_api._parse_lceda_stock({"stockNumber": "26253", "splitRatio": 1}) == 26253
+    assert lcsc_api._parse_lceda_stock({"stockNumber": "100", "splitRatio": None}) == 100
+    assert lcsc_api._parse_lceda_stock({"stockNumber": "bad"}) == 0
+
+
+def test_get_part_data_szlcsc_requires_exact_match(monkeypatch):
+    import lcsc_api
+
+    def fake_post(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if "pro.lceda.cn" in url:
+            codes = kwargs["json"]["codes"]
+            result = []
+            if "C25804" in codes:
+                result.append(
+                    {
+                        "attributes": {
+                            "Supplier Part": "C25804",
+                            "JLCPCB Part Class": "Basic Part",
+                            "LCSC Part Name": "厚膜电阻 10kΩ",
+                            "Manufacturer Part": "0603WAF1002T5E",
+                        }
+                    }
+                )
+            resp.json.return_value = {"result": result}
+        else:
+            resp.json.return_value = {
+                "code": 200,
+                "ok": True,
+                "result": {
+                    "total": 2,
+                    "productList": [
+                        {"code": "C99999", "stockNumber": "1", "splitRatio": 1},
+                        {"code": "C25804", "stockNumber": "43686", "splitRatio": 100, "name": "厚膜电阻 10kΩ"},
+                    ],
+                },
+            }
+        return resp
+
+    monkeypatch.setattr(lcsc_api.requests, "post", fake_post)
+
+    api = lcsc_api.LCSC_API()
+    hit = api.get_part_data_szlcsc("c25804")
+    assert hit["success"] is True
+    vo = hit["data"]["productVO"]
+    assert vo["productCode"] == "C25804"
+    assert vo["stockNumber"] == 4368600
+    assert vo["smtLabel"] == "SMT基础库"
+
+    miss = api.get_part_data_szlcsc("C12345678")
+    assert miss["success"] is False
+    assert "No exact match" in miss["msg"]
+
+
+def test_library_online_only(tmp_path):
+    stubs = {**_make_wx_stub(), **_make_pcbnew_stub()}
+    library_mod = _load_package_module("library", stubs)
+
+    fake_store = SimpleNamespace(
+        get_part_details_cache=lambda num: (
+            {"stock": 100, "type": "Basic", "description": "10k"}
+            if num == "C25804"
+            else None
+        )
+    )
+    fake_parent = SimpleNamespace(project_path=str(tmp_path), store=fake_store)
+    lib = library_mod.Library(fake_parent)
+
+    assert not hasattr(lib, "partsdb_file")
+    assert not hasattr(lib, "download")
+    assert lib.get_part_details("C25804")["type"] == "Basic"
+    assert lib.get_part_details("C25804")["stock"] == 100
+    assert lib.get_part_details("C00000")["stock"] == ""
+
